@@ -126,7 +126,7 @@
         <button type="button" class="link-btn" id="forgot-password" aria-expanded="false" aria-controls="forgot-password-info">Passwort vergessen</button>
         <div class="alert alert-info" id="forgot-password-info" role="status" hidden>
           <svg class="icon icon-sm" aria-hidden="true"><use href="#i-info"/></svg>
-          <span>Bitte wenden Sie sich an <strong>Christian Rudmann</strong>, um das Passwort zurücksetzen zu lassen: <a href="mailto:christian.rudmann@mail.de">christian.rudmann@mail.de</a></span>
+          <span>Zum Zurücksetzen löscht der Administrator des Firebase-Projekts in der Realtime Database unter <code>config</code> den Eintrag <code>adminHash</code> (optional zusätzlich <code>adminSalt</code>). Danach <code>admin.html</code> neu laden: Es erscheint die Erstvergabe, in der ein neues Passwort gesetzt werden kann.</span>
         </div>
       </form>
 

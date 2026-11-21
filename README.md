@@ -220,11 +220,11 @@ Siehe [Sicherheitsmodell](#sicherheitsmodell-und-grenzen).
 
 ### Erstvergabe
 
-Beim ersten Aufruf von `admin.html` fehlen `config/adminSalt` und
-`config/adminHash`. Dann erscheint die Erstvergabe. Das Passwort muss mindestens
-8 Zeichen haben. Der Salt besteht aus 16 zufälligen Bytes (32 Hex-Zeichen), der
-Hash aus `SHA-256(UTF-8(adminSaltHex + password))` (64 Hex-Zeichen). Nach dem
-Speichern ist der Admin automatisch angemeldet.
+Fehlt `config/adminSalt` oder `config/adminHash` (oder ist einer der Werte
+ungültig), erscheint beim Aufruf von `admin.html` die Erstvergabe. Das Passwort
+muss mindestens 8 Zeichen haben. Der Salt besteht aus 16 zufälligen Bytes
+(32 Hex-Zeichen), der Hash aus `SHA-256(UTF-8(adminSaltHex + password))`
+(64 Hex-Zeichen). Nach dem Speichern ist der Admin automatisch angemeldet.
 
 ### Anmeldung und Sitzung
 
@@ -235,50 +235,25 @@ Authentifizierung.
 
 ### Passwort vergessen
 
-Es gibt keinen automatischen E-Mail-Reset. Im Login-Fenster von `admin.html`
-öffnet **Passwort vergessen** einen Hinweis. Bitte wenden Sie sich an
-**Christian Rudmann** unter
-[christian.rudmann@mail.de](mailto:christian.rudmann@mail.de), um den Zugang
-zurücksetzen zu lassen.
-
-#### Notfall-Reset durch den Datenbank-Administrator
-
-Für einen Reset über die Firebase Console gibt es ein Standard-Passwort. Es ist
-bewusst öffentlich und muss nach dem ersten Login sofort geändert werden.
-
-Standard-Passwort: `admin123`
-
-Der Hash wird als `SHA-256(adminSalt + Passwort)` berechnet. Deshalb gehören
-zum Zurücksetzen **beide** Werte – `adminSalt` und `adminHash`:
-
-| Feld | Wert |
-|---|---|
-| `adminSalt` | `a1b2c3d4e5f60718293a4b5c6d7e8f90` |
-| `adminHash` | `0212b518b03b50cc62a0dadc9e897f48190e21e0af3ba93665b4b0085885e265` |
-
-Zum Kopieren als JSON:
-
-```json
-{
-  "adminSalt": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
-  "adminHash": "0212b518b03b50cc62a0dadc9e897f48190e21e0af3ba93665b4b0085885e265"
-}
-```
-
-Vorgehen:
+Es gibt keinen automatischen E-Mail-Reset und kein Standard-Passwort. Zum
+Zurücksetzen löscht der Administrator des Firebase-Projekts den Passwort-Eintrag
+in der Firebase Console:
 
 1. **Realtime Database → Daten** öffnen.
-2. Unter `config` die Werte `adminSalt` und `adminHash` durch die obigen Werte
-   ersetzen (beide Felder, nicht nur den Hash).
-3. `admin.html` neu laden und mit `admin123` anmelden.
-4. Danach unter **Passwort ändern** sofort ein eigenes starkes Passwort setzen.
+2. Unter `config` den Knoten `adminHash` löschen. Optional kann zusätzlich
+   `adminSalt` gelöscht werden; für die Erstvergabe genügt das Löschen des
+   Hashes.
+3. `admin.html` neu laden. Da die Admin-Zugangsdaten nicht mehr vollständig
+   vorhanden sind, erscheint die Erstvergabe.
+4. Ein neues Passwort vergeben. Salt und Hash werden dabei neu erzeugt und
+   gespeichert; der Admin ist anschließend automatisch angemeldet.
 
-Alternativ können die Knoten `config/adminSalt` und `config/adminHash` gelöscht
-werden. Dann erscheint die Erstvergabe und es kann direkt ein neues Passwort
-gesetzt werden.
+Ist die Admin-Seite beim Löschen bereits geöffnet, beendet sie die bestehende
+Sitzung und wechselt automatisch zur Erstvergabe. Das ursprüngliche Passwort
+lässt sich nicht wiederherstellen, weil in der Datenbank nur der Hash liegt.
 
-Achtung: Wer diese Knoten ändert oder löscht, kann den Admin-Zugang übernehmen.
-Der Firebase-Konsolenzugang muss deshalb gut geschützt sein.
+Achtung: Wer diese Knoten ändern oder löschen kann, kann den Admin-Zugang
+übernehmen. Der Firebase-Konsolenzugang muss deshalb gut geschützt sein.
 
 ### Passwort ändern
 
@@ -403,8 +378,9 @@ Manuell zu prüfen:
 10. Protokoll öffnen: Filter kombinieren, Zeitraum prüfen, gelöschte Stände und
     Schichten sowie die Live-Aktualisierung nach einer Änderung kontrollieren.
 11. Alle Reset-Stufen inklusive `ALLES LÖSCHEN` prüfen.
-12. Nach dem Löschen von `config/adminSalt` und `config/adminHash` die
-    Erstvergabe erneut durchlaufen.
+12. Nach dem Löschen von `config/adminHash` (optional zusätzlich
+    `config/adminSalt`) die Erstvergabe erneut durchlaufen und ein neues
+    Passwort setzen; auch das Löschen bei geöffneter Admin-Seite prüfen.
 
 ## Betrieb und Wartung
 
@@ -430,11 +406,11 @@ Manuell zu prüfen:
 |---|---|
 | Banner „Demo-Modus“ | `js/firebase-config.js` enthält noch Platzhalter. Firebase-Werte eintragen. |
 | „Die Konfiguration konnte nicht geladen werden“ / Ladefehler | Prüfen, ob die Realtime Database unter der `databaseURL` existiert (Region), dann Regeln und Internetverbindung prüfen. |
-| Login immer „Passwort falsch.“ | Groß-/Kleinschreibung und Tastaturlayout prüfen; notfalls mit dem Standard-Passwort aus [Passwort vergessen](#passwort-vergessen) zurücksetzen. |
+| Login immer „Passwort falsch.“ | Groß-/Kleinschreibung und Tastaturlayout prüfen; notfalls `config/adminHash` in der Firebase Console löschen und die Erstvergabe erneut durchlaufen. |
 | „Permission denied“ beim Speichern | `database.rules.json` passt nicht zu den geschriebenen Pfaden; Regeln erneut deployen. |
 | Keine WhatsApp-Vorschau | OG-Tags und `assets/og-image.png` müssen unter der öffentlichen HTTPS-URL erreichbar sein. |
 | Kamera/Smartphone zeigt veraltete Daten | Seite neu laden; Echtzeit-Updates benötigen eine aktive Verbindung. |
-| Admin-Lockout | `config/adminSalt` und `config/adminHash` durch die Standardwerte aus [Passwort vergessen](#passwort-vergessen) ersetzen und mit `admin123` anmelden. |
+| Admin-Lockout | `config/adminHash` (optional zusätzlich `config/adminSalt`) in der Firebase Console löschen, `admin.html` neu laden und ein neues Passwort setzen. |
 
 ## Nicht enthalten
 
