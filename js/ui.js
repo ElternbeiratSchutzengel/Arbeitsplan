@@ -494,6 +494,8 @@ export function openModal(id, { opener = document.activeElement, focusSelector =
   config.opener = opener instanceof HTMLElement ? opener : document.activeElement;
   ensureModalViewportSync();
   layer.hidden = false;
+  layer.removeAttribute("aria-hidden");
+  layer.inert = false;
   layer.classList.remove("is-open");
   // Reflow erzwingen, damit die Einblend-Animation startet.
   void layer.offsetWidth;

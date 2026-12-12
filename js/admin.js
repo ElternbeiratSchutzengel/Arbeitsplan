@@ -45,7 +45,6 @@ import {
   touchAdminSession,
   clearAdminSession,
   showToast,
-  setupModal,
   confirmAction,
   initConfirmDialog,
   setButtonBusy,
@@ -220,6 +219,7 @@ const state = {
     dateTo: ""
   },
   logVisibleCount: LOG_PAGE_SIZE,
+  logPreparedCache: null,
   logSearchTimer: null,
   loaded: new Set(),
   dataUnsubs: new Map(),
@@ -229,6 +229,7 @@ const state = {
   eventDirty: false,
   eventBaseline: null,
   demandDraft: {},
+  demandEdited: {},
   demandDirty: false,
   demandShowErrors: false,
   editingStand: null,
@@ -268,12 +269,19 @@ function dataReady() {
   return state.configLoaded && DATA_PATHS.every((path) => state.loaded.has(path));
 }
 
+function isFilledAssignmentRecord(record) {
+  return isObject(record) && typeof record.name === "string" && record.name.trim().length > 0;
+}
+
 function totalAssignmentCount() {
   let total = 0;
   for (const stands of Object.values(state.assignments ?? {})) {
     if (!isObject(stands)) continue;
     for (const slots of Object.values(stands)) {
-      if (isSlotCollection(slots)) total += Object.keys(slots).length;
+      if (!isSlotCollection(slots)) continue;
+      for (const record of Object.values(slots)) {
+        if (isFilledAssignmentRecord(record)) total += 1;
+      }
     }
   }
   return total;
@@ -348,7 +356,8 @@ function countShiftAssignments(shiftId) {
   const stands = state.assignments?.[shiftId];
   if (!isObject(stands)) return 0;
   return Object.values(stands).reduce((sum, slots) => {
-    return sum + (isSlotCollection(slots) ? Object.keys(slots).length : 0);
+    if (!isSlotCollection(slots)) return sum;
+    return sum + Object.values(slots).filter(isFilledAssignmentRecord).length;
   }, 0);
 }
 
@@ -356,7 +365,13 @@ function validSlotEntries(shiftId, standId) {
   const demand = getDemandValue(shiftId, standId);
   const slots = assignmentSlots(shiftId, standId);
   return Object.entries(slots)
-    .filter(([index]) => Number.isInteger(Number(index)) && Number(index) >= 0 && Number(index) < demand)
+    .filter(
+      ([index, record]) =>
+        Number.isInteger(Number(index)) &&
+        Number(index) >= 0 &&
+        Number(index) < demand &&
+        isFilledAssignmentRecord(record)
+    )
     .sort(([a], [b]) => Number(a) - Number(b))
     .map(([index, record]) => ({
       index: Number(index),
@@ -895,6 +910,10 @@ function previousLogDateKey(dateKey) {
 }
 
 function prepareLogEntries() {
+  if (state.logPreparedCache?.source === state.audit_log) {
+    return state.logPreparedCache.result;
+  }
+
   const history = {
     shift: buildLogNameHistory("shift"),
     stand: buildLogNameHistory("stand"),
@@ -919,7 +938,9 @@ function prepareLogEntries() {
       };
     });
 
-  return { history, entries };
+  const result = { history, entries };
+  state.logPreparedCache = { source: state.audit_log, result };
+  return result;
 }
 
 function logFiltersActive() {
@@ -1409,6 +1430,10 @@ function startDataSubscriptions() {
     );
     state.dataUnsubs.set(path, unsubscribe);
   }
+}
+
+function subscribeAuditLog() {
+  if (state.dataUnsubs.has("audit_log")) return;
 
   const unsubscribeLogs = onValue(
     ref(db, "audit_log"),
@@ -1446,11 +1471,13 @@ function stopDataSubscriptions() {
   state.demand = {};
   state.assignments = {};
   state.audit_log = {};
+  state.logPreparedCache = null;
   state.logsLoaded = false;
   state.logsError = "";
   state.logVisibleCount = LOG_PAGE_SIZE;
   state.loaded.clear();
   state.demandDraft = {};
+  state.demandEdited = {};
   state.demandDirty = false;
   state.configImportLoadToken += 1;
   state.configImportDraft = null;
@@ -1584,6 +1611,7 @@ function activateSection(name, { focus = true, updateHash = true } = {}) {
     syncDemandDraft();
     renderDemand();
   } else if (section === "protokoll") {
+    subscribeAuditLog();
     state.logFilters.search = $("log-search")?.value ?? state.logFilters.search;
     renderLogsSection();
   } else if (section === "export") {
@@ -1919,16 +1947,22 @@ function renderGroupOptions() {
   const select = $("stand-group");
   if (!select) return;
   const previous = select.value;
+  const groups = sortedGroups();
+  const signature = groups.map(([id, group]) => `${id}:${group?.name ?? ""}`).join("|");
 
-  clearElement(select);
-  const none = createEl("option", "", "Ohne Gruppe");
-  none.value = "";
-  select.append(none);
+  if (select.dataset.optionsSignature !== signature) {
+    clearElement(select);
+    const none = createEl("option", "", "Ohne Gruppe");
+    none.value = "";
+    select.append(none);
 
-  for (const [id, group] of sortedGroups()) {
-    const option = createEl("option", "", String(group?.name ?? "Gruppe"));
-    option.value = id;
-    select.append(option);
+    for (const [id, group] of groups) {
+      const option = createEl("option", "", String(group?.name ?? "Gruppe"));
+      option.value = id;
+      select.append(option);
+    }
+
+    select.dataset.optionsSignature = signature;
   }
 
   select.value = previous && state.groups[previous] ? previous : "";
@@ -2186,50 +2220,63 @@ async function deleteStand(id) {
   const stand = state.stands[id];
   if (!stand) return;
 
-  const demandPaths = [];
-  let affectedShifts = 0;
-  for (const shiftId of Object.keys(state.demand ?? {})) {
-    if (isObject(state.demand[shiftId]) && id in state.demand[shiftId]) {
-      demandPaths.push(`${shiftId}/${id}`);
-      affectedShifts += 1;
-    }
-  }
-
-  const assignmentPaths = [];
-  let assignmentCount = 0;
-  const assignmentAuditEntries = [];
-  for (const shiftId of Object.keys(state.assignments ?? {})) {
-    const slots = state.assignments?.[shiftId]?.[id];
-    if (isSlotCollection(slots) && Object.keys(slots).length > 0) {
-      assignmentPaths.push(`${shiftId}/${id}`);
-      for (const [slotIndex, record] of Object.entries(slots)) {
-        assignmentCount += 1;
-        const numericSlot = Number(slotIndex);
-        assignmentAuditEntries.push({
-          action: "delete",
-          entity: "assignment",
-          entityId: `${shiftId}/${id}/${slotIndex}`,
-          shiftId,
-          standId: id,
-          slotIndex: Number.isInteger(numericSlot) ? numericSlot : null,
-          oldValue: record,
-          newValue: null
-        });
+  function buildCascade() {
+    const demandPaths = [];
+    let affectedShifts = 0;
+    for (const shiftId of Object.keys(state.demand ?? {})) {
+      if (isObject(state.demand[shiftId]) && id in state.demand[shiftId]) {
+        demandPaths.push(`${shiftId}/${id}`);
+        affectedShifts += 1;
       }
     }
+
+    const assignmentPaths = [];
+    let assignmentCount = 0;
+    const assignmentAuditEntries = [];
+    for (const shiftId of Object.keys(state.assignments ?? {})) {
+      const slots = state.assignments?.[shiftId]?.[id];
+      if (isSlotCollection(slots) && Object.keys(slots).length > 0) {
+        assignmentPaths.push(`${shiftId}/${id}`);
+        for (const [slotIndex, record] of Object.entries(slots)) {
+          if (record === null || record === undefined) continue;
+          assignmentCount += 1;
+          const numericSlot = Number(slotIndex);
+          assignmentAuditEntries.push({
+            action: "delete",
+            entity: "assignment",
+            entityId: `${shiftId}/${id}/${slotIndex}`,
+            shiftId,
+            standId: id,
+            slotIndex: Number.isInteger(numericSlot) ? numericSlot : null,
+            oldValue: record,
+            newValue: null
+          });
+        }
+      }
+    }
+
+    return { demandPaths, affectedShifts, assignmentPaths, assignmentCount, assignmentAuditEntries };
   }
+
+  const initialCascade = buildCascade();
 
   await confirmAction({
     title: "Stand löschen?",
     message: [
       `Der Stand „${stand.name ?? "Stand"}“ wird endgültig gelöscht.`,
-      `Dabei werden der Bedarf in ${affectedShifts} ${affectedShifts === 1 ? "Schicht" : "Schichten"} und ${assignmentCount} ${assignmentCount === 1 ? "Helfer-Eintrag" : "Helfer-Einträge"} entfernt.`,
+      `Dabei werden der Bedarf in ${initialCascade.affectedShifts} ${initialCascade.affectedShifts === 1 ? "Schicht" : "Schichten"} und ${initialCascade.assignmentCount} ${initialCascade.assignmentCount === 1 ? "Helfer-Eintrag" : "Helfer-Einträge"} entfernt.`,
       "Die übrigen Stände, Schichten und Gruppen bleiben unverändert."
     ],
     confirmLabel: "Stand löschen",
     danger: true,
     onConfirm: async () => {
       try {
+        const fresh = buildCascade();
+        const updates = { [`stands/${id}`]: null };
+        for (const path of fresh.demandPaths) updates[`demand/${path}`] = null;
+        for (const path of fresh.assignmentPaths) updates[`assignments/${path}`] = null;
+        await update(ref(db), updates);
+
         await writeAudit({
           action: "delete",
           entity: "stand",
@@ -2237,19 +2284,8 @@ async function deleteStand(id) {
           oldValue: stand,
           newValue: null
         });
-        await Promise.all(assignmentAuditEntries.map((entry) => writeAudit(entry)));
+        await Promise.all(fresh.assignmentAuditEntries.map((entry) => writeAudit(entry)));
 
-        const operations = [remove(ref(db, `stands/${id}`))];
-        if (demandPaths.length > 0) {
-          const demandUpdates = Object.fromEntries(demandPaths.map((path) => [path, null]));
-          operations.push(update(ref(db, "demand"), demandUpdates));
-        }
-        if (assignmentPaths.length > 0) {
-          const assignmentUpdates = Object.fromEntries(assignmentPaths.map((path) => [path, null]));
-          operations.push(update(ref(db, "assignments"), assignmentUpdates));
-        }
-
-        await Promise.all(operations);
         markWriteSuccess();
         if (state.editingStand === id) closeStandEditor();
       } catch (error) {
@@ -2461,22 +2497,27 @@ async function deleteShift(id) {
   if (!shift) return;
   const assignmentCount = countShiftAssignments(id);
   const hasDemand = Boolean(state.demand?.[id]);
-  const assignmentAuditEntries = [];
-  for (const [standId, slots] of Object.entries(state.assignments?.[id] ?? {})) {
-    if (!isSlotCollection(slots)) continue;
-    for (const [slotIndex, record] of Object.entries(slots)) {
-      const numericSlot = Number(slotIndex);
-      assignmentAuditEntries.push({
-        action: "delete",
-        entity: "assignment",
-        entityId: `${id}/${standId}/${slotIndex}`,
-        shiftId: id,
-        standId,
-        slotIndex: Number.isInteger(numericSlot) ? numericSlot : null,
-        oldValue: record,
-        newValue: null
-      });
+
+  function buildAssignmentAuditEntries() {
+    const entries = [];
+    for (const [standId, slots] of Object.entries(state.assignments?.[id] ?? {})) {
+      if (!isSlotCollection(slots)) continue;
+      for (const [slotIndex, record] of Object.entries(slots)) {
+        if (record === null || record === undefined) continue;
+        const numericSlot = Number(slotIndex);
+        entries.push({
+          action: "delete",
+          entity: "assignment",
+          entityId: `${id}/${standId}/${slotIndex}`,
+          shiftId: id,
+          standId,
+          slotIndex: Number.isInteger(numericSlot) ? numericSlot : null,
+          oldValue: record,
+          newValue: null
+        });
+      }
     }
+    return entries;
   }
 
   await confirmAction({
@@ -2490,6 +2531,13 @@ async function deleteShift(id) {
     danger: true,
     onConfirm: async () => {
       try {
+        const freshAuditEntries = buildAssignmentAuditEntries();
+        await update(ref(db), {
+          [`shifts/${id}`]: null,
+          [`demand/${id}`]: null,
+          [`assignments/${id}`]: null
+        });
+
         await writeAudit({
           action: "delete",
           entity: "shift",
@@ -2497,13 +2545,8 @@ async function deleteShift(id) {
           oldValue: shift,
           newValue: null
         });
-        await Promise.all(assignmentAuditEntries.map((entry) => writeAudit(entry)));
+        await Promise.all(freshAuditEntries.map((entry) => writeAudit(entry)));
 
-        await Promise.all([
-          remove(ref(db, `shifts/${id}`)),
-          remove(ref(db, `demand/${id}`)),
-          remove(ref(db, `assignments/${id}`))
-        ]);
         markWriteSuccess();
         if (state.editingShift === id) closeShiftEditor();
       } catch (error) {
@@ -2703,9 +2746,13 @@ async function deleteGroup(id) {
   const group = state.groups[id];
   if (!group) return;
 
-  const affectedStands = Object.entries(state.stands)
-    .filter(([, stand]) => stand?.groupId === id)
-    .map(([standId, stand]) => ({ standId, stand }));
+  function buildAffectedStands() {
+    return Object.entries(state.stands)
+      .filter(([, stand]) => stand?.groupId === id)
+      .map(([standId, stand]) => ({ standId, stand }));
+  }
+
+  const affectedStands = buildAffectedStands();
 
   await confirmAction({
     title: "Gruppe löschen?",
@@ -2720,6 +2767,13 @@ async function deleteGroup(id) {
     danger: true,
     onConfirm: async () => {
       try {
+        const freshAffectedStands = buildAffectedStands();
+        const updates = { [`groups/${id}`]: null };
+        for (const { standId } of freshAffectedStands) {
+          updates[`stands/${standId}/groupId`] = null;
+        }
+        await update(ref(db), updates);
+
         await writeAudit({
           action: "delete",
           entity: "group",
@@ -2728,15 +2782,6 @@ async function deleteGroup(id) {
           newValue: null
         });
 
-        const operations = [remove(ref(db, `groups/${id}`))];
-        if (affectedStands.length > 0) {
-          const standUpdates = Object.fromEntries(
-            affectedStands.map(({ standId }) => [`${standId}/groupId`, null])
-          );
-          operations.push(update(ref(db, "stands"), standUpdates));
-        }
-
-        await Promise.all(operations);
         markWriteSuccess();
         if (state.editingGroup === id) closeGroupEditor();
       } catch (error) {
@@ -2775,19 +2820,25 @@ function draftValue(shiftId, standId) {
 
 function syncDemandDraft() {
   const previous = state.demandDraft ?? {};
+  const previousEdited = state.demandEdited ?? {};
   const next = {};
+  const nextEdited = {};
 
   for (const [shiftId] of sortedShifts()) {
     next[shiftId] = {};
+    nextEdited[shiftId] = {};
     for (const [standId] of sortedStands()) {
       const saved = String(getDemandValue(shiftId, standId));
       const previousValue = previous?.[shiftId]?.[standId];
+      const edited = state.demandDirty && Boolean(previousEdited?.[shiftId]?.[standId]);
       next[shiftId][standId] =
-        state.demandDirty && previousValue !== undefined ? String(previousValue) : saved;
+        edited && previousValue !== undefined ? String(previousValue) : saved;
+      nextEdited[shiftId][standId] = edited;
     }
   }
 
   state.demandDraft = next;
+  state.demandEdited = nextEdited;
   if (!state.demandDirty) state.demandShowErrors = false;
   updateDemandDirtyState();
 }
@@ -2868,6 +2919,22 @@ function renderDemand() {
     }
     return;
   }
+
+  const activeDemandInput =
+    document.activeElement?.dataset?.demandInput &&
+    content.contains(document.activeElement)
+      ? document.activeElement
+      : null;
+  const demandFocus = activeDemandInput
+    ? {
+        shiftId: activeDemandInput.dataset.shiftId,
+        standId: activeDemandInput.dataset.standId,
+        selectionStart:
+          typeof activeDemandInput.selectionStart === "number"
+            ? activeDemandInput.selectionStart
+            : null
+      }
+    : null;
 
   clearElement(thead);
   clearElement(tbody);
@@ -2954,6 +3021,21 @@ function renderDemand() {
   }
 
   updateDemandInputStyles();
+
+  if (demandFocus) {
+    const candidates = qsa(demandInputSelector(demandFocus.shiftId, demandFocus.standId));
+    const target = candidates.find((element) => element.offsetParent !== null) ?? candidates[0];
+    if (target) {
+      target.focus({ preventScroll: true });
+      if (demandFocus.selectionStart !== null) {
+        try {
+          target.setSelectionRange(demandFocus.selectionStart, demandFocus.selectionStart);
+        } catch {
+          /* Auswahlposition ist optional. */
+        }
+      }
+    }
+  }
 }
 
 function handleDemandInput(event) {
@@ -2963,6 +3045,8 @@ function handleDemandInput(event) {
   const { shiftId, standId } = input.dataset;
   if (!state.demandDraft[shiftId]) state.demandDraft[shiftId] = {};
   state.demandDraft[shiftId][standId] = input.value;
+  if (!state.demandEdited?.[shiftId]) state.demandEdited[shiftId] = {};
+  state.demandEdited[shiftId][standId] = true;
 
   for (const twin of qsa(demandInputSelector(shiftId, standId))) {
     if (twin !== input) twin.value = input.value;
@@ -2985,6 +3069,8 @@ function resetDemandDraftToZero() {
     const { shiftId, standId } = input.dataset;
     if (!state.demandDraft[shiftId]) state.demandDraft[shiftId] = {};
     state.demandDraft[shiftId][standId] = "0";
+    if (!state.demandEdited?.[shiftId]) state.demandEdited[shiftId] = {};
+    state.demandEdited[shiftId][standId] = true;
   }
   state.demandShowErrors = false;
   const error = $("demand-error");
@@ -3010,7 +3096,11 @@ function validateDemandDraft() {
       values[shiftId][standId] = result.valid ? result.value : 0;
       if (!result.valid) {
         invalidCount += 1;
-        if (!firstInvalid) firstInvalid = qs(demandInputSelector(shiftId, standId));
+        if (!firstInvalid) {
+          const candidates = qsa(demandInputSelector(shiftId, standId));
+          firstInvalid =
+            candidates.find((element) => element.offsetParent !== null) ?? candidates[0] ?? null;
+        }
       }
     }
   }
@@ -3041,7 +3131,8 @@ function collectDemandReductions(values) {
       if (newDemand >= oldDemand) continue;
 
       const entries = Object.entries(assignmentSlots(shiftId, standId))
-        .filter(([index]) => {
+        .filter(([index, record]) => {
+          if (record === null || record === undefined) return false;
           const slot = Number(index);
           return Number.isInteger(slot) && slot >= 0 && slot >= newDemand;
         })
@@ -3103,61 +3194,60 @@ async function handleDemandSave() {
     if (!confirmed) return;
   }
 
+  const freshReductions = collectDemandReductions(validation.values);
+
   const button = $("demand-save");
   setButtonBusy(button, true, "Wird gespeichert …");
 
   const demandUpdates = {};
   const assignmentUpdates = {};
-  const auditTasks = [];
-  let removedAssignments = 0;
+  const auditEntries = [];
 
   for (const [shiftId, stands] of Object.entries(validation.values)) {
     for (const [standId, newDemand] of Object.entries(stands)) {
       demandUpdates[`${shiftId}/${standId}`] = newDemand;
       const oldDemand = getDemandValue(shiftId, standId);
       if (oldDemand !== newDemand) {
-        auditTasks.push(
-          writeAudit({
-            action: "update",
-            entity: "demand",
-            entityId: `${shiftId}/${standId}`,
-            shiftId,
-            standId,
-            oldValue: { demand: oldDemand },
-            newValue: { demand: newDemand }
-          })
-        );
+        auditEntries.push({
+          action: "update",
+          entity: "demand",
+          entityId: `${shiftId}/${standId}`,
+          shiftId,
+          standId,
+          oldValue: { demand: oldDemand },
+          newValue: { demand: newDemand }
+        });
       }
     }
   }
 
-  for (const reduction of reductions) {
+  for (const reduction of freshReductions) {
     for (const entry of reduction.entries) {
       assignmentUpdates[`${reduction.shiftId}/${reduction.standId}/${entry.slotIndex}`] = null;
-      removedAssignments += 1;
-      auditTasks.push(
-        writeAudit({
-          action: "delete",
-          entity: "assignment",
-          entityId: `${reduction.shiftId}/${reduction.standId}/${entry.slotIndex}`,
-          shiftId: reduction.shiftId,
-          standId: reduction.standId,
-          slotIndex: entry.slotIndex,
-          oldValue: entry.record,
-          newValue: null
-        })
-      );
+      auditEntries.push({
+        action: "delete",
+        entity: "assignment",
+        entityId: `${reduction.shiftId}/${reduction.standId}/${entry.slotIndex}`,
+        shiftId: reduction.shiftId,
+        standId: reduction.standId,
+        slotIndex: entry.slotIndex,
+        oldValue: entry.record,
+        newValue: null
+      });
     }
   }
 
   try {
-    await update(ref(db, "demand"), demandUpdates);
-
-    if (Object.keys(assignmentUpdates).length > 0) {
-      await update(ref(db, "assignments"), assignmentUpdates);
+    const rootUpdates = {};
+    for (const [path, value] of Object.entries(demandUpdates)) {
+      rootUpdates[`demand/${path}`] = value;
     }
+    for (const path of Object.keys(assignmentUpdates)) {
+      rootUpdates[`assignments/${path}`] = null;
+    }
+    await update(ref(db), rootUpdates);
 
-    await Promise.all(auditTasks);
+    await Promise.all(auditEntries.map((entry) => writeAudit(entry)));
 
     const nextDemand = cloneData(state.demand) ?? {};
     for (const [shiftId, stands] of Object.entries(validation.values)) {
@@ -3177,6 +3267,7 @@ async function handleDemandSave() {
     }
 
     state.demandDirty = false;
+    state.demandEdited = {};
     state.demandShowErrors = false;
     syncDemandDraft();
     renderDemand();
@@ -3250,6 +3341,10 @@ function renderDashboard() {
 }
 
 function collectIntegrityIssues() {
+  if (!dataReady()) {
+    return { assignmentPaths: [], demandPaths: [], standGroupPaths: [], total: 0 };
+  }
+
   const assignmentPaths = [];
   const demandPaths = [];
   const standGroupPaths = [];
@@ -3379,45 +3474,26 @@ async function runIntegrityCheck() {
     danger: true,
     onConfirm: async () => {
       try {
+        const freshIssues = collectIntegrityIssues();
+        const updates = {};
+        for (const path of freshIssues.assignmentPaths) updates[`assignments/${path}`] = null;
+        for (const path of freshIssues.demandPaths) updates[`demand/${path}`] = null;
+        for (const path of freshIssues.standGroupPaths) updates[`stands/${path}/groupId`] = null;
+        if (Object.keys(updates).length > 0) {
+          await update(ref(db), updates);
+        }
+
         await writeAudit({
           action: "reset",
           entity: "config",
           entityId: "integrity_check",
           oldValue: {
-            assignments: issues.assignmentPaths.length,
-            demand: issues.demandPaths.length,
-            groupRefs: issues.standGroupPaths.length
+            assignments: freshIssues.assignmentPaths.length,
+            demand: freshIssues.demandPaths.length,
+            groupRefs: freshIssues.standGroupPaths.length
           },
           newValue: null
         });
-
-        const operations = [];
-        if (issues.assignmentPaths.length > 0) {
-          operations.push(
-            update(
-              ref(db, "assignments"),
-              Object.fromEntries(issues.assignmentPaths.map((path) => [path, null]))
-            )
-          );
-        }
-        if (issues.demandPaths.length > 0) {
-          operations.push(
-            update(
-              ref(db, "demand"),
-              Object.fromEntries(issues.demandPaths.map((path) => [path, null]))
-            )
-          );
-        }
-        if (issues.standGroupPaths.length > 0) {
-          operations.push(
-            update(
-              ref(db, "stands"),
-              Object.fromEntries(issues.standGroupPaths.map((path) => [`${path}/groupId`, null]))
-            )
-          );
-        }
-
-        await Promise.all(operations);
         markWriteSuccess();
       } catch (error) {
         reportWriteError(error, "Die Daten konnten nicht vollständig bereinigt werden.");
@@ -3599,6 +3675,7 @@ function isSafeDatabaseKey(value) {
     value.length >= 1 &&
     value.length <= 200 &&
     !RESERVED_DATABASE_KEYS.has(value) &&
+    !/^\d+$/.test(value) &&
     !UNSAFE_DATABASE_KEY.test(value)
   );
 }
@@ -3673,6 +3750,13 @@ function normalizeImportedGroups(raw, errors) {
     if (!Number.isInteger(order) || order < 0) {
       errors.push(`Die Gruppe „${name.value || id}“ hat eine ungültige Reihenfolge.`);
       valid = false;
+    }
+    if (name.valid) {
+      const unique = isUniqueName(name.value, groups, { label: "Gruppenname" });
+      if (!unique.valid) {
+        errors.push(unique.error);
+        valid = false;
+      }
     }
 
     if (valid) groups[id] = { name: name.value, color, order };
@@ -3766,6 +3850,13 @@ function normalizeImportedStands(raw, groups, errors) {
     if (!Number.isInteger(order) || order < 0) {
       errors.push(`Der Stand „${name.value || id}“ hat eine ungültige Reihenfolge.`);
       valid = false;
+    }
+    if (name.valid) {
+      const unique = isUniqueName(name.value, stands, { label: "Standname" });
+      if (!unique.valid) {
+        errors.push(unique.error);
+        valid = false;
+      }
     }
     if (rawGroupId !== undefined && rawGroupId !== null && rawGroupId !== "") {
       if (typeof rawGroupId !== "string" || !hasOwn(groups, rawGroupId)) {
@@ -4166,6 +4257,7 @@ async function handleConfigImport() {
       state.configImportBusy = true;
       renderConfigImportState();
 
+      const freshCleanup = collectImportAssignmentCleanup(draft);
       const updates = {};
       for (const [key, value] of Object.entries(draft.data.event)) {
         updates[`config/${key}`] = value;
@@ -4174,7 +4266,7 @@ async function handleConfigImport() {
       updates.shifts = Object.keys(draft.data.shifts).length > 0 ? cloneData(draft.data.shifts) : null;
       updates.stands = Object.keys(draft.data.stands).length > 0 ? cloneData(draft.data.stands) : null;
       updates.demand = Object.keys(draft.data.demand).length > 0 ? cloneData(draft.data.demand) : null;
-      for (const path of cleanup) {
+      for (const path of freshCleanup) {
         updates[`assignments/${path}`] = null;
       }
 
@@ -4204,8 +4296,9 @@ async function handleConfigImport() {
         state.shifts = cloneData(draft.data.shifts);
         state.stands = cloneData(draft.data.stands);
         state.demand = cloneData(draft.data.demand);
-        removeLocalAssignmentPaths(cleanup);
+        removeLocalAssignmentPaths(freshCleanup);
         state.demandDraft = {};
+        state.demandEdited = {};
         state.demandDirty = false;
         state.demandShowErrors = false;
         state.eventDirty = false;
@@ -4235,6 +4328,32 @@ async function handleConfigImport() {
 
 function pdfConstructor() {
   return window.jspdf && typeof window.jspdf.jsPDF === "function" ? window.jspdf.jsPDF : null;
+}
+
+let pdfLoadPromise = null;
+
+function loadVendorScript(src) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = src;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error(`Die Datei ${src} konnte nicht geladen werden.`));
+    document.head.append(script);
+  });
+}
+
+async function ensurePdfLoaded() {
+  if (pdfConstructor()) return true;
+  pdfLoadPromise ??= (async () => {
+    await loadVendorScript("js/vendor/jspdf.umd.min.js");
+    await loadVendorScript("js/vendor/jspdf.plugin.autotable.min.js");
+  })();
+  try {
+    await pdfLoadPromise;
+  } catch {
+    pdfLoadPromise = null;
+  }
+  return Boolean(pdfConstructor());
 }
 
 function helferListFileName() {
@@ -4380,13 +4499,13 @@ function helferListPdfLayout(doc, table) {
   return { margin, tableWidth, fontSize, padding, standWidth, shiftWidth, shiftCount };
 }
 
-function exportHelferListPdf() {
+async function exportHelferListPdf() {
   if (!dataReady()) {
     showToast("Die Daten werden noch geladen. Bitte versuchen Sie es gleich erneut.", "info");
     return;
   }
 
-  const JsPDF = pdfConstructor();
+  const JsPDF = (await ensurePdfLoaded()) ? pdfConstructor() : null;
   if (!JsPDF) {
     showToast("Der PDF-Export konnte nicht geladen werden. Bitte laden Sie die Seite neu.", "error");
     return;
@@ -4512,7 +4631,10 @@ async function resetEntries() {
     danger: true,
     onConfirm: async () => {
       try {
-        if (!includeAudit) {
+        if (includeAudit) {
+          await update(ref(db), { assignments: null, audit_log: null });
+        } else {
+          await remove(ref(db, "assignments"));
           await writeAudit({
             action: "reset",
             entity: "config",
@@ -4520,11 +4642,6 @@ async function resetEntries() {
             oldValue: null,
             newValue: null
           });
-        }
-
-        await remove(ref(db, "assignments"));
-        if (includeAudit) {
-          await remove(ref(db, "audit_log"));
         }
 
         resetLocalAfterEntries();
@@ -4551,6 +4668,14 @@ async function resetConfiguration() {
     danger: true,
     onConfirm: async () => {
       try {
+        await update(ref(db), {
+          assignments: null,
+          demand: null,
+          stands: null,
+          shifts: null,
+          groups: null
+        });
+
         await writeAudit({
           action: "reset",
           entity: "config",
@@ -4558,14 +4683,6 @@ async function resetConfiguration() {
           oldValue: null,
           newValue: null
         });
-
-        await Promise.all([
-          remove(ref(db, "assignments")),
-          remove(ref(db, "demand")),
-          remove(ref(db, "stands")),
-          remove(ref(db, "shifts")),
-          remove(ref(db, "groups"))
-        ]);
 
         closeStandEditor();
         closeShiftEditor();
@@ -4576,6 +4693,7 @@ async function resetConfiguration() {
         state.shifts = {};
         state.groups = {};
         state.demandDraft = {};
+        state.demandEdited = {};
         state.demandDirty = false;
         state.demandShowErrors = false;
         markWriteSuccess();
@@ -4614,6 +4732,7 @@ async function resetEverything() {
       state.demand = {};
       state.assignments = {};
       state.demandDraft = {};
+      state.demandEdited = {};
       state.demandDirty = false;
       state.demandShowErrors = false;
       state.eventDirty = false;

@@ -5,8 +5,9 @@ firestore-debug.log
 ui-debug.log
 firebase-debug.log
 firebase-debug.log*
-firebase-export-*.json
-firebase-export-*.zip
+firebase-export*.json
+firebase-export*.zip
+*-export*.json
 
 # Node.js / Werkzeuge
 node_modules/

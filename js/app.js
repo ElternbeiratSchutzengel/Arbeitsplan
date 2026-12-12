@@ -13,8 +13,7 @@ import {
   onValue,
   get,
   runTransaction,
-  push,
-  update
+  push
 } from "./firebase.js";
 
 import {
@@ -95,6 +94,7 @@ const SLOT_PATH = (shiftId, standId, slotIndex) =>
 const SLOT_KEY = (shiftId, standId, slotIndex) => `${shiftId}/${standId}/${slotIndex}`;
 
 const LOAD_TIMEOUT_MS = 15000;
+const OFFLINE_QUEUE_KEY = "helferplan.offlineQueue.v1";
 
 const EVENT_FORM_FIELDS = [
   ["event-club", "event-club-error"],
@@ -116,6 +116,7 @@ function init() {
 
   bindStaticEvents();
   setupStaticDialogs();
+  restoreOfflineQueue();
 
   state.pendingUrlFilters = readFiltersFromUrl();
 
@@ -240,6 +241,8 @@ function subscribeConnection() {
         state.hasConnected = true;
         if (previous === false && state.wasOffline) {
           processOfflineQueue();
+        } else if (state.offlineQueue.length > 0) {
+          processOfflineQueue();
         }
       }
     },
@@ -288,6 +291,7 @@ function retryLoading() {
   qs("#plan-content").hidden = false;
   subscribeConnection();
   subscribeData();
+  window.setTimeout(checkInitialLoad, LOAD_TIMEOUT_MS);
 }
 
 function unsubscribeAll() {
@@ -336,6 +340,13 @@ function scheduleRender() {
 }
 
 function render() {
+  if (
+    state.loadError &&
+    DATA_PATHS.every(([key]) => state.loaded.has(key))
+  ) {
+    state.loadError = null;
+  }
+
   if (state.loadError) {
     showLoadError(state.loadError);
     return;
@@ -1065,6 +1076,7 @@ function countFilledSlots(shiftId, standId, demand, { report = true } = {}) {
       }
       continue;
     }
+    if (assignment === null || assignment === undefined) continue;
     if (assignment && typeof assignment === "object" && typeof assignment.name === "string" && assignment.name.trim()) {
       count += 1;
     } else if (report) {
@@ -1327,7 +1339,26 @@ async function submitEventForm(event) {
   setEventFormDisabled(true);
 
   try {
-    await update(ref(db, "config"), values);
+    const outcome = await runTransaction(ref(db, "config"), (current) => {
+      const existing =
+        current && typeof current === "object" && !Array.isArray(current) ? current : {};
+      if (
+        String(existing.eventName ?? "").trim() ||
+        String(existing.eventDate ?? "").trim()
+      ) {
+        return undefined;
+      }
+      return { ...existing, ...values };
+    });
+
+    if (!outcome?.committed) {
+      if (formError) {
+        formError.textContent =
+          "Eine Veranstaltung wurde inzwischen angelegt. Bitte lade die Seite neu.";
+        formError.hidden = false;
+      }
+      return;
+    }
 
     state.config = { ...(state.config ?? {}), ...values };
     state.eventDialogBusy = false;
@@ -1487,6 +1518,16 @@ async function saveSlotDialog() {
   const normalized = normalizeWhitespace(result.value);
   if (dialog.mode === "edit" && normalized === normalizeWhitespace(dialog.initialName)) return;
 
+  if (
+    !state.shifts?.[dialog.shiftId] ||
+    !state.stands?.[dialog.standId] ||
+    dialog.slotIndex >= getDemand(dialog.shiftId, dialog.standId)
+  ) {
+    closeSlotDialog({ restoreFocus: false, silent: true });
+    showToast("Dieser Platz ist nicht mehr verfügbar. Bitte lade den Plan neu.", "error");
+    return;
+  }
+
   const input = qs("#slot-name");
   const save = qs("#slot-save");
   const deleteButton = qs("#slot-delete");
@@ -1613,7 +1654,6 @@ function failSlotOperation(operation, { dialog = null, error = null, queued = fa
   scheduleRender();
 
   console.error("Speichern des Platzes fehlgeschlagen.", error);
-  recordWriteFailure();
 
   if (dialog && state.slotDialog === dialog) {
     dialog.busy = false;
@@ -1642,6 +1682,70 @@ function enqueueOfflineOperation(operation) {
   const existing = state.offlineQueue.findIndex((entry) => entry.key === operation.key);
   if (existing >= 0) state.offlineQueue.splice(existing, 1);
   state.offlineQueue.push(operation);
+  persistOfflineQueue();
+}
+
+function persistOfflineQueue() {
+  try {
+    if (state.offlineQueue.length === 0) {
+      window.localStorage.removeItem(OFFLINE_QUEUE_KEY);
+    } else {
+      window.localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(state.offlineQueue));
+    }
+  } catch {
+    /* Warteschlange bleibt für diese Sitzung im Speicher. */
+  }
+}
+
+function restoreOfflineQueue() {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(window.localStorage.getItem(OFFLINE_QUEUE_KEY) ?? "null");
+  } catch {
+    return;
+  }
+  if (!Array.isArray(parsed)) return;
+
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== "object") continue;
+    const { shiftId, standId, slotIndex } = entry;
+    if (typeof shiftId !== "string" || !shiftId) continue;
+    if (typeof standId !== "string" || !standId) continue;
+    if (!Number.isInteger(slotIndex) || slotIndex < 0) continue;
+    if (entry.kind !== "upsert" && entry.kind !== "delete") continue;
+    if (entry.expectedName !== null && typeof entry.expectedName !== "string") continue;
+    if (entry.kind === "upsert") {
+      const value = entry.value;
+      if (!value || typeof value !== "object" || typeof value.name !== "string") continue;
+      if (!Number.isFinite(Number(value.createdAt)) || !Number.isFinite(Number(value.updatedAt))) continue;
+    }
+
+    const key = SLOT_KEY(shiftId, standId, slotIndex);
+    const operation = {
+      kind: entry.kind,
+      action: ["create", "update", "delete"].includes(entry.action)
+        ? entry.action
+        : entry.kind === "delete"
+          ? "delete"
+          : "create",
+      shiftId,
+      standId,
+      slotIndex,
+      expectedName: entry.expectedName ?? null,
+      value: entry.kind === "delete" ? null : entry.value,
+      key
+    };
+    const existing = state.offlineQueue.findIndex((item) => item.key === key);
+    if (existing >= 0) state.offlineQueue.splice(existing, 1);
+    state.offlineQueue.push(operation);
+    state.pendingWrites.set(
+      key,
+      operation.kind === "delete"
+        ? { type: "delete" }
+        : { type: "upsert", name: operation.value.name }
+    );
+  }
+  persistOfflineQueue();
 }
 
 async function processOfflineQueue() {
@@ -1654,12 +1758,15 @@ async function processOfflineQueue() {
       try {
         const outcome = await commitSlotOperation(operation);
         finishSlotOperation(operation, outcome);
+        persistOfflineQueue();
       } catch (error) {
         if (!state.connection) {
           state.offlineQueue.unshift(operation);
+          persistOfflineQueue();
           break;
         }
         failSlotOperation(operation, { error, queued: true });
+        persistOfflineQueue();
       }
     }
   } finally {
@@ -1670,14 +1777,17 @@ async function processOfflineQueue() {
 async function handleSlotConflict(dialog, key) {
   let latest = null;
   try {
-    const snapshot = await get(ref(db, SLOT_PATH(dialog.shiftId, dialog.standId, dialog.slotIndex)));
+    let timeoutId = null;
+    const snapshot = await Promise.race([
+      get(ref(db, SLOT_PATH(dialog.shiftId, dialog.standId, dialog.slotIndex))),
+      new Promise((_, reject) => {
+        timeoutId = window.setTimeout(() => reject(new Error("Zeitüberschreitung beim Laden.")), 15000);
+      })
+    ]).finally(() => window.clearTimeout(timeoutId));
     latest = snapshot?.val() ?? null;
   } catch (error) {
     console.error("Aktuellen Platzstand konnte nicht gelesen werden.", error);
   }
-
-  const latestName =
-    latest && typeof latest === "object" && typeof latest.name === "string" ? latest.name : null;
 
   if (state.slotDialog !== dialog) {
     state.focusSlotKey = key;
@@ -1702,7 +1812,6 @@ async function handleSlotConflict(dialog, key) {
   qs("#slot-conflict").hidden = false;
 
   // Konflikt ist sichtbar; „Aktualisieren“ liest den aktuellen Stand erneut ein.
-  dialog.latestName = latestName;
   qs("#slot-name").setAttribute("aria-invalid", "false");
   qs("#slot-name-error").textContent = "";
 }
@@ -1713,6 +1822,7 @@ async function refreshSlotDialog() {
 
   try {
     const snapshot = await get(ref(db, SLOT_PATH(dialog.shiftId, dialog.standId, dialog.slotIndex)));
+    if (state.slotDialog !== dialog) return;
     const latest = snapshot?.val() ?? null;
     const latestName =
       latest && typeof latest === "object" && typeof latest.name === "string" ? latest.name : null;
@@ -1736,6 +1846,7 @@ async function refreshSlotDialog() {
     validateSlotInput({ touched: false });
     showToast("Aktueller Stand geladen.", "info");
   } catch (error) {
+    if (state.slotDialog !== dialog) return;
     console.error("Aktualisieren des Dialogs fehlgeschlagen.", error);
     showToast("Der aktuelle Stand konnte nicht geladen werden.", "error");
   }
@@ -1793,9 +1904,10 @@ async function deleteSlotFromDialog() {
   const shift = state.shifts?.[dialog.shiftId];
   const stand = state.stands?.[dialog.standId];
 
+  const expectedName = dialog.expectedName;
   const confirmed = await confirmAction({
     title: "Eintrag wirklich löschen?",
-    message: `Der Eintrag von ${dialog.expectedName} bei ${stand?.name ?? "Stand"} in der ${shift?.name ?? "Schicht"} (Platz ${dialog.slotIndex + 1}) wird entfernt. Der Platz wird wieder frei.`,
+    message: `Der Eintrag von ${expectedName} bei ${stand?.name ?? "Stand"} in der ${shift?.name ?? "Schicht"} (Platz ${dialog.slotIndex + 1}) wird entfernt. Der Platz wird wieder frei.`,
     confirmLabel: "Löschen",
     cancelLabel: "Abbrechen",
     danger: true
@@ -1803,10 +1915,10 @@ async function deleteSlotFromDialog() {
 
   if (!confirmed || state.slotDialog !== dialog) return;
 
-  await performDelete(dialog);
+  await performDelete(dialog, expectedName);
 }
 
-async function performDelete(dialog) {
+async function performDelete(dialog, expectedName = dialog.expectedName) {
   const key = SLOT_KEY(dialog.shiftId, dialog.standId, dialog.slotIndex);
   const operation = {
     kind: "delete",
@@ -1814,7 +1926,7 @@ async function performDelete(dialog) {
     shiftId: dialog.shiftId,
     standId: dialog.standId,
     slotIndex: dialog.slotIndex,
-    expectedName: dialog.expectedName,
+    expectedName,
     value: null,
     key
   };
@@ -1856,7 +1968,7 @@ async function performDelete(dialog) {
 }
 
 /* --------------------------------------------------------------------------
-   Audit-Log & Fehlerzähler
+   Audit-Log
    -------------------------------------------------------------------------- */
 
 function writeAssignmentAudit({ action, shiftId, standId, slotIndex, oldValue, newValue }) {
@@ -1883,15 +1995,6 @@ function writeAssignmentAudit({ action, shiftId, standId, slotIndex, oldValue, n
     }
   } catch (error) {
     console.error("Audit-Log-Eintrag konnte nicht geschrieben werden.", error);
-  }
-}
-
-function recordWriteFailure() {
-  try {
-    const current = Number(window.sessionStorage.getItem("helferplan.writeFailures") ?? "0");
-    window.sessionStorage.setItem("helferplan.writeFailures", String(current + 1));
-  } catch {
-    /* optional */
   }
 }
 

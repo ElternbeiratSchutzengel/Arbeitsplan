@@ -78,6 +78,13 @@ def main() -> int:
         )
         return 1
 
+    if args.host not in {"127.0.0.1", "localhost", "::1"}:
+        print(
+            "Warnung: Der Server ist über das Netzwerk erreichbar und liefert das "
+            "gesamte Projektverzeichnis aus. Nur in vertrauenswürdigen Netzen nutzen.",
+            file=sys.stderr,
+        )
+
     browser_host = "127.0.0.1" if args.host in {"0.0.0.0", "::"} else args.host
     url = f"http://{browser_host}:{args.port}/index.html"
 
